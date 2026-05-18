@@ -108,51 +108,6 @@ foreach(bundled_library ${PLUGIN_BUNDLED_LIBRARIES})
     COMPONENT Runtime)
 endforeach(bundled_library)
 
-# === WPE Library Symlink Creation ===
-# Create the necessary soname symlinks so the WPE libraries can find each other at runtime
-install(CODE "
-  # Create symlinks for WPE libraries in the lib directory
-  set(LIB_DIR \"${INSTALL_BUNDLE_LIB_DIR}\")
-    
-    # Function to create soname symlinks for a library
-    macro(create_lib_symlinks LIB_PATTERN SONAME_BASE)
-      file(GLOB LIB_FILES \"\${LIB_DIR}/\${LIB_PATTERN}\")
-      if(LIB_FILES)
-        list(GET LIB_FILES 0 REAL_LIB)
-        get_filename_component(REAL_LIB_NAME \"\${REAL_LIB}\" NAME)
-        
-        # Create .so.X symlink (e.g., libwpe-1.0.so.1 -> libwpe-1.0.so.1.10.0)
-        set(SONAME_LINK \"\${LIB_DIR}/\${SONAME_BASE}.so.1\")
-        if(NOT EXISTS \"\${SONAME_LINK}\")
-          execute_process(COMMAND \${CMAKE_COMMAND} -E create_symlink
-            \"\${REAL_LIB_NAME}\" \"\${SONAME_LINK}\")
-          message(STATUS \"Created symlink: \${SONAME_LINK} -> \${REAL_LIB_NAME}\")
-        endif()
-        
-        # Create .so symlink (e.g., libwpe-1.0.so -> libwpe-1.0.so.1)
-        set(SO_LINK \"\${LIB_DIR}/\${SONAME_BASE}.so\")
-        if(NOT EXISTS \"\${SO_LINK}\")
-          execute_process(COMMAND \${CMAKE_COMMAND} -E create_symlink
-            \"\${SONAME_BASE}.so.1\" \"\${SO_LINK}\")
-          message(STATUS \"Created symlink: \${SO_LINK} -> \${SONAME_BASE}.so.1\")
-        endif()
-      endif()
-    endmacro()
-    
-    # Create symlinks for each WPE library
-    create_lib_symlinks(\"libWPEWebKit-2.0.so.*.*.*\" \"libWPEWebKit-2.0\")
-    create_lib_symlinks(\"libwpe-1.0.so.*.*.*\" \"libwpe-1.0\")
-    create_lib_symlinks(\"libWPEBackend-fdo-1.0.so.*.*.*\" \"libWPEBackend-fdo-1.0\")
-    
-    # Create the default backend symlink that WPE expects
-    set(DEFAULT_BACKEND_LINK \"\${LIB_DIR}/libWPEBackend-default.so\")
-    if(NOT EXISTS \"\${DEFAULT_BACKEND_LINK}\")
-      execute_process(COMMAND \${CMAKE_COMMAND} -E create_symlink
-        \"libWPEBackend-fdo-1.0.so.1\" \"\${DEFAULT_BACKEND_LINK}\")
-      message(STATUS \"Created symlink: \${DEFAULT_BACKEND_LINK} -> libWPEBackend-fdo-1.0.so.1\")
-    endif()
-  " COMPONENT Runtime)
-
 # Copy the native assets provided by the build.dart from all packages.
 set(NATIVE_ASSETS_DIR "${PROJECT_BUILD_DIR}native_assets/linux/")
 install(DIRECTORY "${NATIVE_ASSETS_DIR}"

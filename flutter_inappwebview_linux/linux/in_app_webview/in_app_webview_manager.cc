@@ -292,13 +292,13 @@ void InAppWebViewManager::RemoveWindowWebView(int64_t windowId) {
 }
 
 void InAppWebViewManager::ClearAllCache(FlMethodCall* method_call, bool includeDiskFiles) {
-  WebKitNetworkSession* session = webkit_network_session_get_default();
-  if (session == nullptr) {
+  WebKitWebContext* context = webkit_web_context_get_default();
+  if (context == nullptr) {
     fl_method_call_respond_success(method_call, fl_value_new_bool(FALSE), nullptr);
     return;
   }
 
-  WebKitWebsiteDataManager* data_manager = webkit_network_session_get_website_data_manager(session);
+  WebKitWebsiteDataManager* data_manager = webkit_web_context_get_website_data_manager(context);
   if (data_manager == nullptr) {
     fl_method_call_respond_success(method_call, fl_value_new_bool(FALSE), nullptr);
     return;

@@ -2,7 +2,7 @@
 #define FLUTTER_INAPPWEBVIEW_PLUGIN_PROXY_MANAGER_H_
 
 #include <flutter_linux/flutter_linux.h>
-#include <wpe/webkit.h>
+#include <webkit2/webkit2.h>
 
 #include <memory>
 #include <optional>
@@ -41,7 +41,7 @@ struct ProxySettings {
 
 /**
  * Manages proxy settings for WPE WebKit.
- * Uses WebKitNetworkProxySettings and WebKitNetworkSession for proxy configuration.
+ * Uses WebKitNetworkProxySettings and WebKitWebsiteDataManager for proxy configuration.
  */
 class ProxyManager : public ChannelDelegate {
  public:

@@ -1,6 +1,6 @@
 #include "webview_environment.h"
 
-#include <wpe/webkit.h>
+#include <webkit2/webkit2.h>
 
 #include <cstring>
 #include <sstream>
@@ -235,7 +235,7 @@ void WebViewEnvironment::create(const std::string& id, FlValue* settings) {
     auto extensionsDir = get_optional_fl_map_value<std::string>(
         settings, "webProcessExtensionsDirectory");
     if (extensionsDir.has_value() && !extensionsDir->empty()) {
-      webkit_web_context_set_web_process_extensions_directory(context, extensionsDir->c_str());
+      webkit_web_context_set_web_extensions_directory(context, extensionsDir->c_str());
     }
 
     // sandboxPaths

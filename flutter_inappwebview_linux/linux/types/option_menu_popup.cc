@@ -1,6 +1,6 @@
 #include "option_menu_popup.h"
 
-#include <wpe/webkit.h>
+#include <webkit2/webkit2.h>
 
 #include <algorithm>
 #include <cmath>

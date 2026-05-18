@@ -327,7 +327,7 @@ void InAppWebViewSettings::applyToWebView(WebKitWebView* webview) const {
 
   // Set background color
   if (transparentBackground) {
-    WebKitColor bg = {0.0, 0.0, 0.0, 0.0};
+    GdkRGBA bg = {0.0, 0.0, 0.0, 0.0};
     webkit_web_view_set_background_color(webview, &bg);
   }
 

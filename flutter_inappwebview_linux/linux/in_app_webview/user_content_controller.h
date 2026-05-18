@@ -6,7 +6,7 @@
 // Manages user scripts and plugin scripts for a WebKitWebView.
 // This is analogous to WKUserContentController in WKWebView.
 
-#include <wpe/webkit.h>
+#include <webkit2/webkit2.h>
 
 #include <functional>
 #include <map>
