@@ -16,7 +16,8 @@ bool string_equals(const gchar* a, const char* b) {
   return strcmp(a, b) == 0;
 }
 
-// Parse SameSite attribute from string
+#if SOUP_CHECK_VERSION(2, 70, 0)
+// Parse SameSite attribute from string.
 SoupSameSitePolicy parseSameSite(const std::string& sameSite) {
   if (sameSite == "Strict") {
     return SOUP_SAME_SITE_POLICY_STRICT;
@@ -38,6 +39,7 @@ std::string sameSiteToString(SoupSameSitePolicy policy) {
       return "None";
   }
 }
+#endif
 }  // namespace
 
 // === Cookie ===
@@ -66,15 +68,21 @@ Cookie::Cookie(SoupCookie* soupCookie) : isSecure(false), isHttpOnly(false) {
   if (p != nullptr)
     path = std::string(p);
 
-  GDateTime* expires = soup_cookie_get_expires(soupCookie);
+  auto* expires = soup_cookie_get_expires(soupCookie);
   if (expires != nullptr) {
+#ifdef FLUTTER_INAPPWEBVIEW_USE_LIBSOUP2
+    gint64 unix_time = soup_date_to_time_t(expires);
+#else
     gint64 unix_time = g_date_time_to_unix(expires);
+#endif
     expiresDate = unix_time * 1000;  // Convert to milliseconds
   }
 
   isSecure = soup_cookie_get_secure(soupCookie);
   isHttpOnly = soup_cookie_get_http_only(soupCookie);
+#if SOUP_CHECK_VERSION(2, 70, 0)
   sameSite = sameSiteToString(soup_cookie_get_same_site_policy(soupCookie));
+#endif
 }
 
 Cookie::Cookie(FlValue* map) : isSecure(false), isHttpOnly(false) {
@@ -116,19 +124,29 @@ SoupCookie* Cookie::toSoupCookie(const std::string& url) const {
   if (cookie != nullptr) {
     if (expiresDate.has_value()) {
       gint64 unix_time = expiresDate.value() / 1000;  // Convert from milliseconds
+#ifdef FLUTTER_INAPPWEBVIEW_USE_LIBSOUP2
+      SoupDate* expires = soup_date_new_from_time_t(static_cast<time_t>(unix_time));
+      if (expires != nullptr) {
+        soup_cookie_set_expires(cookie, expires);
+        soup_date_free(expires);
+      }
+#else
       GDateTime* expires = g_date_time_new_from_unix_utc(unix_time);
       if (expires != nullptr) {
         soup_cookie_set_expires(cookie, expires);
         g_date_time_unref(expires);
       }
+#endif
     }
 
     soup_cookie_set_secure(cookie, isSecure);
     soup_cookie_set_http_only(cookie, isHttpOnly);
 
+#if SOUP_CHECK_VERSION(2, 70, 0)
     if (sameSite.has_value()) {
       soup_cookie_set_same_site_policy(cookie, parseSameSite(sameSite.value()));
     }
+#endif
   }
 
   if (guri != nullptr) {
@@ -165,10 +183,9 @@ CookieManager::~CookieManager() {
 
 WebKitCookieManager* CookieManager::getCookieManager() {
   if (cookie_manager_ == nullptr) {
-    // WPE WebKit 2.x uses NetworkSession API instead of WebContext
-    WebKitNetworkSession* session = webkit_network_session_get_default();
-    if (session != nullptr) {
-      cookie_manager_ = webkit_network_session_get_cookie_manager(session);
+    WebKitWebContext* context = webkit_web_context_get_default();
+    if (context != nullptr) {
+      cookie_manager_ = webkit_web_context_get_cookie_manager(context);
     }
   }
   return cookie_manager_;
@@ -532,10 +549,9 @@ void CookieManager::deleteCookies(const std::string& url, const std::string& dom
 }
 
 void CookieManager::deleteAllCookies(std::function<void(bool)> callback) {
-  // WPE WebKit 2.x uses NetworkSession API
-  WebKitNetworkSession* session = webkit_network_session_get_default();
+  WebKitWebContext* context = webkit_web_context_get_default();
   WebKitWebsiteDataManager* manager =
-      session != nullptr ? webkit_network_session_get_website_data_manager(session) : nullptr;
+      context != nullptr ? webkit_web_context_get_website_data_manager(context) : nullptr;
 
   if (manager == nullptr) {
     callback(false);

@@ -84,7 +84,7 @@ packages:
     source: sdk
     version: "0.0.0"
   flutter_inappwebview_internal_annotations:
-    dependency: transitive
+    dependency: "direct overridden"
     description:
       path: "../../dev_packages/flutter_inappwebview_internal_annotations"
       relative: true

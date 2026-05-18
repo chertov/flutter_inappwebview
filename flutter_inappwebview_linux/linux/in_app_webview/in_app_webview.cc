@@ -1,9 +1,8 @@
-// WPE WebKit-based InAppWebView implementation
+// WebKitGTK-based InAppWebView implementation
 //
-// This file provides offscreen web rendering using WPE WebKit.
-// Supports two backend APIs:
-// - WPEPlatform (HAVE_WPE_PLATFORM): New modern API for WPE WebKit 2.40+
-// - WPEBackend-FDO (HAVE_WPE_BACKEND_LEGACY): Legacy API for older systems
+// This file provides offscreen web rendering using WebKitGTK hosted in a
+// GtkOffscreenWindow. WPE code paths are kept behind feature guards for older
+// source compatibility, but the default Linux build targets WebKitGTK 4.1.
 
 #include "in_app_webview.h"
 
@@ -145,6 +144,79 @@ std::string GenerateRandomSecret(size_t length = 32) {
   return result;
 }
 
+#if !defined(HAVE_WPE_PLATFORM) && !defined(HAVE_WPE_BACKEND_LEGACY)
+static guint32 MonotonicTimeMillis() {
+  return static_cast<guint32>(g_get_monotonic_time() / 1000);
+}
+
+static guint MapGtkMouseButton(int button) {
+  switch (button) {
+    case 1:
+      return 1;  // Primary -> left
+    case 2:
+      return 3;  // Secondary -> right
+    case 3:
+      return 2;  // Tertiary -> middle
+    default:
+      return 1;
+  }
+}
+
+static GdkModifierType GtkButtonMask(guint button) {
+  switch (button) {
+    case 1:
+      return GDK_BUTTON1_MASK;
+    case 2:
+      return GDK_BUTTON2_MASK;
+    case 3:
+      return GDK_BUTTON3_MASK;
+    case 4:
+      return GDK_BUTTON4_MASK;
+    case 5:
+      return GDK_BUTTON5_MASK;
+    default:
+      return static_cast<GdkModifierType>(0);
+  }
+}
+
+static GdkModifierType ToGtkModifiers(uint32_t modifiers) {
+  GdkModifierType state = static_cast<GdkModifierType>(0);
+  if ((modifiers & 1) != 0) {
+    state = static_cast<GdkModifierType>(state | GDK_CONTROL_MASK);
+  }
+  if ((modifiers & 2) != 0) {
+    state = static_cast<GdkModifierType>(state | GDK_SHIFT_MASK);
+  }
+  if ((modifiers & 4) != 0) {
+    state = static_cast<GdkModifierType>(state | GDK_MOD1_MASK);
+  }
+  if ((modifiers & 8) != 0) {
+    state = static_cast<GdkModifierType>(state | GDK_MOD4_MASK);
+  }
+  return state;
+}
+
+static void DispatchGtkEvent(GtkWidget* widget, GdkEvent* event) {
+  if (event == nullptr) {
+    return;
+  }
+
+  if (widget == nullptr || !gtk_widget_get_realized(widget)) {
+    gdk_event_free(event);
+    return;
+  }
+
+  GdkWindow* window = gtk_widget_get_window(widget);
+  if (window != nullptr) {
+    event->any.window = window;
+    g_object_ref(window);
+  }
+
+  gtk_widget_event(widget, event);
+  gdk_event_free(event);
+}
+#endif
+
 }  // namespace
 
 #ifdef HAVE_WPE_BACKEND_LEGACY
@@ -214,7 +286,8 @@ bool InAppWebView::IsWpeWebKitAvailable() {
     debugLog("InAppWebView: Using WPEBackend-FDO API (legacy)");
   }
 #else
-  #error "Neither HAVE_WPE_PLATFORM nor HAVE_WPE_BACKEND_LEGACY is defined"
+  debugLog("InAppWebView: Using WebKitGTK backend");
+  available = true;
 #endif
 
   return available;
@@ -357,6 +430,7 @@ void InAppWebView::AttachChannel(FlBinaryMessenger* messenger, const std::string
 
 InAppWebView::~InAppWebView() {
   debugLog("dealloc InAppWebView");
+  is_disposing_.store(true);
 
   CleanupMonitorChangeHandlers();
 
@@ -383,9 +457,9 @@ InAppWebView::~InAppWebView() {
 
   // Disconnect download-started signal from NetworkSession before destroying webview
   if (webview_ != nullptr && download_started_handler_id_ != 0) {
-    WebKitNetworkSession* network_session = webkit_web_view_get_network_session(webview_);
-    if (network_session != nullptr) {
-      g_signal_handler_disconnect(network_session, download_started_handler_id_);
+    WebKitWebContext* web_context = webkit_web_view_get_context(webview_);
+    if (web_context != nullptr) {
+      g_signal_handler_disconnect(web_context, download_started_handler_id_);
     }
     download_started_handler_id_ = 0;
   }
@@ -501,6 +575,14 @@ InAppWebView::~InAppWebView() {
     g_object_unref(webview_);
     webview_ = nullptr;
   }
+#else
+  StopWebKitGtkSnapshotTimer();
+
+  if (offscreen_window_ != nullptr) {
+    gtk_widget_destroy(offscreen_window_);
+    offscreen_window_ = nullptr;
+  }
+  webview_ = nullptr;
 #endif
 }
 
@@ -647,6 +729,8 @@ void InAppWebView::InitWpeBackend() {
         return self->OnPointerLockRequest(lock);
       },
       this);
+#else
+  // WebKitGTK uses GTK widgets directly; no separate backend object is needed.
 #endif
 }
 
@@ -883,11 +967,85 @@ void InAppWebView::InitWebView(const InAppWebViewCreationParams& params) {
     webkit_web_view_set_settings(webview_, settings);
     g_object_unref(settings);
   }
+#else
+  WebKitSettings* webkitSettings = webkit_settings_new();
+  bool useIncognito = params.initialSettings && params.initialSettings->incognito;
+  WebKitWebsiteDataManager* ephemeralDataManager = nullptr;
+  WebKitWebContext* ephemeralWebContext = nullptr;
+  WebKitWebContext* webContext = params.webContext;
+
+  if (useIncognito && webContext == nullptr && params.relatedWebView == nullptr) {
+    ephemeralDataManager = webkit_website_data_manager_new_ephemeral();
+    ephemeralWebContext = webkit_web_context_new_with_website_data_manager(ephemeralDataManager);
+    webContext = ephemeralWebContext;
+    debugLog("InAppWebView: Creating WebKitGTK WebView with ephemeral website data manager");
+  }
+
+  if (params.relatedWebView != nullptr) {
+    webview_ = WEBKIT_WEB_VIEW(g_object_new(WEBKIT_TYPE_WEB_VIEW,
+        "user-content-manager", webkit_web_view_get_user_content_manager(params.relatedWebView),
+        "settings", webkit_web_view_get_settings(params.relatedWebView),
+        "related-view", params.relatedWebView,
+        nullptr));
+  } else if (webContext != nullptr) {
+    debugLog("InAppWebView: Creating WebKitGTK WebView with custom WebKitWebContext");
+    webview_ = WEBKIT_WEB_VIEW(g_object_new(WEBKIT_TYPE_WEB_VIEW,
+        "web-context", webContext,
+        "settings", webkitSettings,
+        nullptr));
+  } else {
+    webview_ = WEBKIT_WEB_VIEW(g_object_new(WEBKIT_TYPE_WEB_VIEW,
+        "settings", webkitSettings,
+        nullptr));
+  }
+
+  if (webkitSettings != nullptr) {
+    g_object_unref(webkitSettings);
+  }
+  if (ephemeralWebContext != nullptr) {
+    g_object_unref(ephemeralWebContext);
+  }
+  if (ephemeralDataManager != nullptr) {
+    g_object_unref(ephemeralDataManager);
+  }
+
+  if (webview_ == nullptr) {
+    errorLog("InAppWebView: Failed to create WebKitGTK WebView");
+    return;
+  }
+
+  offscreen_window_ = gtk_offscreen_window_new();
+  if (offscreen_window_ == nullptr) {
+    errorLog("InAppWebView: Failed to create GtkOffscreenWindow");
+    g_object_unref(webview_);
+    webview_ = nullptr;
+    return;
+  }
+
+  gtk_window_set_default_size(GTK_WINDOW(offscreen_window_), width_, height_);
+  gtk_widget_set_size_request(GTK_WIDGET(webview_), width_, height_);
+  gtk_widget_set_can_focus(GTK_WIDGET(webview_), TRUE);
+  gtk_container_add(GTK_CONTAINER(offscreen_window_), GTK_WIDGET(webview_));
+  gtk_widget_show(GTK_WIDGET(webview_));
+  gtk_widget_show(offscreen_window_);
+  gtk_widget_realize(offscreen_window_);
+  gtk_widget_realize(GTK_WIDGET(webview_));
+  gtk_widget_grab_focus(GTK_WIDGET(webview_));
+
+  if (params.initialSettings != nullptr) {
+    WebKitWebsiteDataManager* dataManager = webkit_web_view_get_website_data_manager(webview_);
+    if (dataManager != nullptr && params.initialSettings->itpEnabled) {
+      webkit_website_data_manager_set_itp_enabled(dataManager, TRUE);
+      debugLog("InAppWebView: ITP enabled");
+    }
+  }
+
+  StartWebKitGtkSnapshotTimer();
 #endif
 
   // === Common initialization (both APIs) ===
   
-  WebKitColor bg = {1.0, 1.0, 1.0, 1.0};
+  GdkRGBA bg = {1.0, 1.0, 1.0, 1.0};
   webkit_web_view_set_background_color(webview_, &bg);
 
   user_content_controller_ = std::make_unique<UserContentController>(webview_);
@@ -944,11 +1102,23 @@ void InAppWebView::RegisterEventHandlers() {
   g_signal_connect(webview_, "run-file-chooser", G_CALLBACK(OnRunFileChooser), this);
   g_signal_connect(webview_, "show-option-menu", G_CALLBACK(OnShowOptionMenu), this);
 
-  // Connect to download-started signal on NetworkSession (WPE WebKit 2.40+ API)
-  // Note: In WPE WebKit, download-started is on NetworkSession, not WebView
-  WebKitNetworkSession* network_session = webkit_web_view_get_network_session(webview_);
-  if (network_session != nullptr) {
-    download_started_handler_id_ = g_signal_connect(network_session, "download-started", G_CALLBACK(OnDownloadStarted), this);
+#if !defined(HAVE_WPE_PLATFORM) && !defined(HAVE_WPE_BACKEND_LEGACY)
+  g_signal_connect(GTK_WIDGET(webview_), "draw",
+                   G_CALLBACK(+[](GtkWidget*, cairo_t*, gpointer user_data) -> gboolean {
+                     auto* self = static_cast<InAppWebView*>(user_data);
+                     if (self != nullptr) {
+                       self->CaptureWebKitGtkSnapshot();
+                     }
+                     return FALSE;
+                   }),
+                   this);
+#endif
+
+  // Connect to download-started signal on NetworkSession.
+  WebKitWebContext* web_context = webkit_web_view_get_context(webview_);
+  if (web_context != nullptr) {
+    download_started_handler_id_ =
+        g_signal_connect(web_context, "download-started", G_CALLBACK(OnDownloadStarted), this);
   }
 
   // Connect to back-forward-list changed signal for navigation state updates
@@ -959,15 +1129,14 @@ void InAppWebView::RegisterEventHandlers() {
   }
 
   // Connect to notify::camera-capture-state signal for onCameraCaptureStateChanged
-  // Available since WPE WebKit 2.34
   g_signal_connect(webview_, "notify::camera-capture-state",
                    G_CALLBACK(OnNotifyCameraCaptureState), this);
 
   // Connect to notify::microphone-capture-state signal for onMicrophoneCaptureStateChanged
-  // Available since WPE WebKit 2.34
   g_signal_connect(webview_, "notify::microphone-capture-state",
                    G_CALLBACK(OnNotifyMicrophoneCaptureState), this);
 
+#if defined(HAVE_WPE_PLATFORM) || defined(HAVE_WPE_BACKEND_LEGACY)
   webkit_web_view_add_frame_displayed_callback(
       webview_,
       [](WebKitWebView*, gpointer data) {
@@ -975,6 +1144,7 @@ void InAppWebView::RegisterEventHandlers() {
         self->OnFrameDisplayed(data);
       },
       this, nullptr);
+#endif
 }
 
 void InAppWebView::PrepareAndAddUserScripts() {
@@ -1170,6 +1340,121 @@ void InAppWebView::UpdateMonitorRefreshRate() {
   }
 #endif
 }
+
+#if !defined(HAVE_WPE_PLATFORM) && !defined(HAVE_WPE_BACKEND_LEGACY)
+void InAppWebView::StartWebKitGtkSnapshotTimer() {
+  if (snapshot_timer_id_ != 0) {
+    return;
+  }
+
+  snapshot_timer_id_ = g_timeout_add(
+      33,
+      [](gpointer user_data) -> gboolean {
+        auto* self = static_cast<InAppWebView*>(user_data);
+        if (self == nullptr || self->is_disposing_.load()) {
+          if (self != nullptr) {
+            self->snapshot_timer_id_ = 0;
+          }
+          return G_SOURCE_REMOVE;
+        }
+
+        if (self->webview_ != nullptr) {
+          gtk_widget_queue_draw(GTK_WIDGET(self->webview_));
+        }
+        self->CaptureWebKitGtkSnapshot();
+        return G_SOURCE_CONTINUE;
+      },
+      this);
+}
+
+void InAppWebView::StopWebKitGtkSnapshotTimer() {
+  if (snapshot_timer_id_ != 0) {
+    g_source_remove(snapshot_timer_id_);
+    snapshot_timer_id_ = 0;
+  }
+}
+
+void InAppWebView::CaptureWebKitGtkSnapshot() {
+  if (offscreen_window_ == nullptr || webview_ == nullptr || !is_visible_ ||
+      is_disposing_.load()) {
+    return;
+  }
+
+  if (!GTK_IS_OFFSCREEN_WINDOW(offscreen_window_)) {
+    return;
+  }
+
+  cairo_surface_t* source_surface =
+      gtk_offscreen_window_get_surface(GTK_OFFSCREEN_WINDOW(offscreen_window_));
+  if (source_surface == nullptr) {
+    return;
+  }
+
+  cairo_surface_flush(source_surface);
+
+  cairo_surface_t* image_surface = source_surface;
+  bool owns_image_surface = false;
+
+  if (cairo_surface_get_type(source_surface) != CAIRO_SURFACE_TYPE_IMAGE) {
+    image_surface = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, width_, height_);
+    if (cairo_surface_status(image_surface) != CAIRO_STATUS_SUCCESS) {
+      cairo_surface_destroy(image_surface);
+      return;
+    }
+
+    cairo_t* cr = cairo_create(image_surface);
+    cairo_set_source_surface(cr, source_surface, 0, 0);
+    cairo_paint(cr);
+    cairo_destroy(cr);
+    owns_image_surface = true;
+  }
+
+  int surface_width = cairo_image_surface_get_width(image_surface);
+  int surface_height = cairo_image_surface_get_height(image_surface);
+  int stride = cairo_image_surface_get_stride(image_surface);
+  unsigned char* source_data = cairo_image_surface_get_data(image_surface);
+
+  if (surface_width <= 0 || surface_height <= 0 || stride <= 0 || source_data == nullptr) {
+    if (owns_image_surface) {
+      cairo_surface_destroy(image_surface);
+    }
+    return;
+  }
+
+  const size_t row_size = static_cast<size_t>(surface_width) * 4;
+  const size_t output_size = row_size * static_cast<size_t>(surface_height);
+  size_t write_idx = write_buffer_index_.load(std::memory_order_acquire);
+
+  {
+    std::lock_guard<std::mutex> lock(buffer_swap_mutex_);
+    auto& buffer = pixel_buffers_[write_idx];
+    buffer.data.resize(output_size);
+    buffer.width = static_cast<size_t>(surface_width);
+    buffer.height = static_cast<size_t>(surface_height);
+
+    for (int y = 0; y < surface_height; ++y) {
+      FastMemcpy(buffer.data.data() + static_cast<size_t>(y) * row_size,
+                 source_data + static_cast<size_t>(y) * static_cast<size_t>(stride),
+                 row_size);
+    }
+
+    ConvertARGB32ToRGBA(buffer.data.data(), buffer.data.data(), surface_width, surface_height,
+                        static_cast<int>(row_size));
+
+    size_t previous_read = read_buffer_index_.load(std::memory_order_acquire);
+    read_buffer_index_.store(write_idx, std::memory_order_release);
+    write_buffer_index_.store(previous_read, std::memory_order_release);
+  }
+
+  if (owns_image_surface) {
+    cairo_surface_destroy(image_surface);
+  }
+
+  if (on_frame_available_) {
+    on_frame_available_();
+  }
+}
+#endif
 
 // === WPE Backend Callbacks ===
 
@@ -2743,6 +3028,13 @@ void InAppWebView::setSize(int width, int height) {
   if (wpe_backend_ != nullptr) {
     wpe_view_backend_dispatch_set_size(wpe_backend_, width_, height_);
   }
+#else
+  if (offscreen_window_ != nullptr && webview_ != nullptr) {
+    gtk_window_resize(GTK_WINDOW(offscreen_window_), width_, height_);
+    gtk_widget_set_size_request(GTK_WIDGET(webview_), width_, height_);
+    gtk_widget_queue_resize(GTK_WIDGET(webview_));
+    CaptureWebKitGtkSnapshot();
+  }
 #endif
 }
 
@@ -2762,6 +3054,11 @@ void InAppWebView::setScaleFactor(double scale_factor) {
 #ifdef HAVE_WPE_BACKEND_LEGACY
   if (wpe_backend_ != nullptr) {
     wpe_view_backend_dispatch_set_device_scale_factor(wpe_backend_, scale_factor_);
+  }
+#elif !defined(HAVE_WPE_PLATFORM)
+  if (webview_ != nullptr) {
+    gtk_widget_queue_draw(GTK_WIDGET(webview_));
+    CaptureWebKitGtkSnapshot();
   }
 #endif
 }
@@ -2800,6 +3097,13 @@ void InAppWebView::setFocused(bool focused) {
       wpe_view_backend_remove_activity_state(wpe_backend_, wpe_view_activity_state_focused);
     }
   }
+#else
+  if (webview_ != nullptr) {
+    if (focused) {
+      gtk_widget_grab_focus(GTK_WIDGET(webview_));
+    }
+    CaptureWebKitGtkSnapshot();
+  }
 #endif
 }
 
@@ -2826,6 +3130,20 @@ void InAppWebView::setVisible(bool visible) {
     } else {
       wpe_view_backend_remove_activity_state(wpe_backend_, wpe_view_activity_state_visible);
       wpe_view_backend_remove_activity_state(wpe_backend_, wpe_view_activity_state_in_window);
+    }
+  }
+#else
+  if (offscreen_window_ != nullptr) {
+    if (visible) {
+      gtk_widget_show(offscreen_window_);
+      if (webview_ != nullptr) {
+        gtk_widget_show(GTK_WIDGET(webview_));
+      }
+      StartWebKitGtkSnapshotTimer();
+      CaptureWebKitGtkSnapshot();
+    } else {
+      StopWebKitGtkSnapshotTimer();
+      gtk_widget_hide(offscreen_window_);
     }
   }
 #endif
@@ -3113,6 +3431,20 @@ void InAppWebView::SetCursorPos(double x, double y) {
     event.modifiers = current_modifiers_ | button_state_;  // Include pressed button modifiers
     wpe_view_backend_dispatch_pointer_event(wpe_backend_, &event);
   }
+#else
+  if (webview_ != nullptr) {
+    GdkEvent* event = gdk_event_new(GDK_MOTION_NOTIFY);
+    event->motion.time = MonotonicTimeMillis();
+    event->motion.x = x;
+    event->motion.y = y;
+    event->motion.x_root = x + texture_offset_x_;
+    event->motion.y_root = y + texture_offset_y_;
+    event->motion.state = static_cast<GdkModifierType>(
+        ToGtkModifiers(current_modifiers_) | static_cast<GdkModifierType>(button_state_));
+    event->motion.is_hint = FALSE;
+    DispatchGtkEvent(GTK_WIDGET(webview_), event);
+    CaptureWebKitGtkSnapshot();
+  }
 #endif
 }
 
@@ -3287,6 +3619,65 @@ void InAppWebView::SetPointerButton(int kind, int button, int clickCount) {
   }
 
   wpe_view_backend_dispatch_pointer_event(wpe_backend_, &event);
+#else
+  if (webview_ == nullptr)
+    return;
+
+  guint gtk_button = MapGtkMouseButton(button);
+  GdkModifierType button_mask = GtkButtonMask(gtk_button);
+  GdkModifierType modifiers = ToGtkModifiers(current_modifiers_);
+  guint32 time = MonotonicTimeMillis();
+
+  switch (static_cast<WpePointerEventKind>(kind)) {
+    case WpePointerEventKind::Down: {
+      button_state_ |= static_cast<uint32_t>(button_mask);
+
+      GdkEvent* motion_event = gdk_event_new(GDK_MOTION_NOTIFY);
+      motion_event->motion.time = time;
+      motion_event->motion.x = cursor_x_;
+      motion_event->motion.y = cursor_y_;
+      motion_event->motion.x_root = cursor_x_ + texture_offset_x_;
+      motion_event->motion.y_root = cursor_y_ + texture_offset_y_;
+      motion_event->motion.state = static_cast<GdkModifierType>(
+          modifiers | static_cast<GdkModifierType>(button_state_));
+      motion_event->motion.is_hint = FALSE;
+      DispatchGtkEvent(GTK_WIDGET(webview_), motion_event);
+
+      GdkEvent* button_event = gdk_event_new(GDK_BUTTON_PRESS);
+      button_event->button.time = time;
+      button_event->button.x = cursor_x_;
+      button_event->button.y = cursor_y_;
+      button_event->button.x_root = cursor_x_ + texture_offset_x_;
+      button_event->button.y_root = cursor_y_ + texture_offset_y_;
+      button_event->button.state = static_cast<GdkModifierType>(
+          modifiers | static_cast<GdkModifierType>(button_state_));
+      button_event->button.button = gtk_button;
+      DispatchGtkEvent(GTK_WIDGET(webview_), button_event);
+      break;
+    }
+    case WpePointerEventKind::Up: {
+      GdkEvent* button_event = gdk_event_new(GDK_BUTTON_RELEASE);
+      button_event->button.time = time;
+      button_event->button.x = cursor_x_;
+      button_event->button.y = cursor_y_;
+      button_event->button.x_root = cursor_x_ + texture_offset_x_;
+      button_event->button.y_root = cursor_y_ + texture_offset_y_;
+      button_event->button.state = static_cast<GdkModifierType>(
+          modifiers | static_cast<GdkModifierType>(button_state_));
+      button_event->button.button = gtk_button;
+      DispatchGtkEvent(GTK_WIDGET(webview_), button_event);
+
+      button_state_ &= ~static_cast<uint32_t>(button_mask);
+      break;
+    }
+    case WpePointerEventKind::Update:
+      SetCursorPos(cursor_x_, cursor_y_);
+      break;
+    default:
+      break;
+  }
+
+  CaptureWebKitGtkSnapshot();
 #endif
 }
 
@@ -3352,6 +3743,22 @@ void InAppWebView::SetScrollDelta(double dx, double dy) {
   event.y_axis = dy * scale_factor_;
 
   wpe_view_backend_dispatch_axis_event(wpe_backend_, &event.base);
+#else
+  if (webview_ == nullptr)
+    return;
+
+  GdkEvent* event = gdk_event_new(GDK_SCROLL);
+  event->scroll.time = MonotonicTimeMillis();
+  event->scroll.x = cursor_x_;
+  event->scroll.y = cursor_y_;
+  event->scroll.x_root = cursor_x_ + texture_offset_x_;
+  event->scroll.y_root = cursor_y_ + texture_offset_y_;
+  event->scroll.state = ToGtkModifiers(current_modifiers_);
+  event->scroll.direction = GDK_SCROLL_SMOOTH;
+  event->scroll.delta_x = dx * scroll_multiplier_;
+  event->scroll.delta_y = dy * scroll_multiplier_;
+  DispatchGtkEvent(GTK_WIDGET(webview_), event);
+  CaptureWebKitGtkSnapshot();
 #endif
 }
 
@@ -3447,6 +3854,34 @@ void InAppWebView::SendKeyEvent(int type, int64_t keyCode, int scanCode, int mod
   event.modifiers = current_modifiers_;
 
   wpe_view_backend_dispatch_keyboard_event(wpe_backend_, &event);
+#else
+  if (webview_ == nullptr)
+    return;
+
+  GdkEventType event_type;
+  switch (type) {
+    case 0:
+    case 2:
+      event_type = GDK_KEY_PRESS;
+      break;
+    case 1:
+      event_type = GDK_KEY_RELEASE;
+      break;
+    default:
+      return;
+  }
+
+  GdkEvent* event = gdk_event_new(event_type);
+  event->key.time = MonotonicTimeMillis();
+  event->key.state = ToGtkModifiers(current_modifiers_);
+  event->key.keyval = static_cast<guint>(keyCode);
+  event->key.hardware_keycode = static_cast<guint16>(scanCode);
+  event->key.group = 0;
+  event->key.is_modifier = FALSE;
+  event->key.length = static_cast<guint>(characters.size());
+  event->key.string = characters.empty() ? nullptr : g_strdup(characters.c_str());
+  DispatchGtkEvent(GTK_WIDGET(webview_), event);
+  CaptureWebKitGtkSnapshot();
 #endif
 }
 
@@ -3563,6 +3998,27 @@ void InAppWebView::SendTouchEvent(
   event.modifiers = current_modifiers_;
 
   wpe_view_backend_dispatch_touch_event(wpe_backend_, &event);
+#else
+  // WebKitGTK receives pointer events through GDK here. For the Flutter Linux
+  // texture path this preserves tap/drag behavior even when touch-specific GDK
+  // devices are not available.
+  SetCursorPos(x, y);
+  switch (type) {
+    case 0:
+      SetPointerButton(static_cast<int>(WpePointerEventKind::Down),
+                       static_cast<int>(WpePointerButton::Primary), 1);
+      break;
+    case 1:
+    case 3:
+      SetPointerButton(static_cast<int>(WpePointerEventKind::Up),
+                       static_cast<int>(WpePointerButton::Primary), 1);
+      break;
+    case 2:
+      CaptureWebKitGtkSnapshot();
+      break;
+    default:
+      break;
+  }
 #endif
 }
 
@@ -3727,6 +4183,8 @@ void InAppWebView::SetOnFrameAvailable(std::function<void()> callback) {
       return G_SOURCE_REMOVE;
     }, new std::tuple<WPEToplevel*, int, int>(toplevel, w, h), nullptr);
   }
+#elif !defined(HAVE_WPE_BACKEND_LEGACY)
+  CaptureWebKitGtkSnapshot();
 #endif
 }
 
@@ -4068,9 +4526,8 @@ gboolean InAppWebView::OnLoadFailedWithTlsErrors(WebKitWebView* web_view, gchar*
       // Extract host from failing_uri
       std::string host = get_host_from_url(std::string(failing_uri != nullptr ? failing_uri : ""));
       if (!host.empty()) {
-        // Get the network session from the web view
-        WebKitNetworkSession* network_session = webkit_web_view_get_network_session(web_view);
-        webkit_network_session_allow_tls_certificate_for_host(network_session, certificate, host.c_str());
+        WebKitWebContext* web_context = webkit_web_view_get_context(web_view);
+        webkit_web_context_allow_tls_certificate_for_host(web_context, certificate, host.c_str());
         // Reload the page to retry with the allowed certificate
         webkit_web_view_reload(web_view);
       }
@@ -6210,15 +6667,14 @@ void InAppWebView::setMicrophoneCaptureState(int state) {
 std::optional<std::string> InAppWebView::getMetaThemeColor() const {
   if (webview_ == nullptr) return std::nullopt;
   
-  WebKitColor color;
+  GdkRGBA color;
   gboolean hasColor = webkit_web_view_get_theme_color(webview_, &color);
   
   if (!hasColor) {
     return std::nullopt;
   }
   
-  // Convert WebKitColor (RGBA in 0.0-1.0 range) to hex string format #RRGGBBAA
-  // Note: WebKitColor has red, green, blue, alpha as gdouble (0.0-1.0)
+  // Convert GdkRGBA (0.0-1.0 range) to hex string format #RRGGBBAA.
   int r = static_cast<int>(color.red * 255.0 + 0.5);
   int g = static_cast<int>(color.green * 255.0 + 0.5);
   int b = static_cast<int>(color.blue * 255.0 + 0.5);
@@ -6940,7 +7396,7 @@ gboolean InAppWebView::OnRunFileChooser(WebKitWebView* web_view,
 
 gboolean InAppWebView::OnShowOptionMenu(WebKitWebView* web_view,
                                         WebKitOptionMenu* menu,
-                                        WebKitRectangle* rectangle,
+                                        GdkRectangle* rectangle,
                                         gpointer user_data) {
   auto* self = static_cast<InAppWebView*>(user_data);
   
@@ -7078,7 +7534,7 @@ void InAppWebView::OnNotifyMicrophoneCaptureState(GObject* object, GParamSpec* p
 
 // === Download Signal Handler ===
 
-void InAppWebView::OnDownloadStarted(WebKitNetworkSession* network_session,
+void InAppWebView::OnDownloadStarted(WebKitWebContext* context,
                                      WebKitDownload* download,
                                      gpointer user_data) {
   auto* self = static_cast<InAppWebView*>(user_data);

@@ -96,9 +96,11 @@ void ProxyManager::HandleMethodCall(FlMethodCall* method_call) {
 }
 
 void ProxyManager::setProxyOverride(const ProxySettings& settings) {
-  WebKitNetworkSession* session = webkit_network_session_get_default();
-  if (session == nullptr) {
-    errorLog("ProxyManager: Failed to get default network session");
+  WebKitWebContext* context = webkit_web_context_get_default();
+  WebKitWebsiteDataManager* dataManager =
+      context != nullptr ? webkit_web_context_get_website_data_manager(context) : nullptr;
+  if (dataManager == nullptr) {
+    errorLog("ProxyManager: Failed to get default website data manager");
     return;
   }
 
@@ -177,24 +179,26 @@ void ProxyManager::setProxyOverride(const ProxySettings& settings) {
         proxySettings, entry.first.c_str(), entry.second.c_str());
   }
 
-  // Apply the proxy settings to the session
-  webkit_network_session_set_proxy_settings(
-      session, WEBKIT_NETWORK_PROXY_MODE_CUSTOM, proxySettings);
+  // Apply the proxy settings to the default website data manager.
+  webkit_website_data_manager_set_network_proxy_settings(
+      dataManager, WEBKIT_NETWORK_PROXY_MODE_CUSTOM, proxySettings);
 
   // Free the proxy settings
   webkit_network_proxy_settings_free(proxySettings);
 }
 
 void ProxyManager::clearProxyOverride() {
-  WebKitNetworkSession* session = webkit_network_session_get_default();
-  if (session == nullptr) {
-    errorLog("ProxyManager: Failed to get default network session");
+  WebKitWebContext* context = webkit_web_context_get_default();
+  WebKitWebsiteDataManager* dataManager =
+      context != nullptr ? webkit_web_context_get_website_data_manager(context) : nullptr;
+  if (dataManager == nullptr) {
+    errorLog("ProxyManager: Failed to get default website data manager");
     return;
   }
 
   // Revert to system default proxy settings
-  webkit_network_session_set_proxy_settings(
-      session, WEBKIT_NETWORK_PROXY_MODE_DEFAULT, nullptr);
+  webkit_website_data_manager_set_network_proxy_settings(
+      dataManager, WEBKIT_NETWORK_PROXY_MODE_DEFAULT, nullptr);
 }
 
 }  // namespace flutter_inappwebview_plugin

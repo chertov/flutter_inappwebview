@@ -30,11 +30,11 @@ WebStorageManager::WebStorageManager(PluginInstance* plugin)
   fl_method_channel_set_method_call_handler(
       channel_, HandleMethodCall, this, nullptr);
 
-  // Get the default website data manager from the network session
-  WebKitNetworkSession* session = webkit_network_session_get_default();
-  if (session != nullptr) {
-    data_manager_ = webkit_network_session_get_website_data_manager(session);
-    // data_manager_ is owned by session, don't unref it
+  // Get the default website data manager from the default WebKit context.
+  WebKitWebContext* context = webkit_web_context_get_default();
+  if (context != nullptr) {
+    data_manager_ = webkit_web_context_get_website_data_manager(context);
+    // data_manager_ is owned by context, don't unref it.
   }
 }
 

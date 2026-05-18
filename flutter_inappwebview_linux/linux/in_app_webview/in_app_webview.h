@@ -1,34 +1,15 @@
 #ifndef FLUTTER_INAPPWEBVIEW_PLUGIN_IN_APP_WEBVIEW_H_
 #define FLUTTER_INAPPWEBVIEW_PLUGIN_IN_APP_WEBVIEW_H_
 
-// WPE WebKit-based InAppWebView implementation
+// WebKitGTK-based InAppWebView implementation
 //
-// Uses WPE WebKit for offscreen web rendering.
-// Supports two APIs:
-// - WPEPlatform (HAVE_WPE_PLATFORM): New modern API for WPE WebKit 2.40+
-// - WPEBackend-FDO (HAVE_WPE_BACKEND_LEGACY): Legacy API for older systems
-//
-// WPE WebKit is designed for embedded systems and offers excellent offscreen rendering
-// capabilities through its backend system.
-//
-// Key features:
-// - No GTK widget hierarchy required
-// - Uses DMA-BUF based buffer sharing for GPU efficiency
-// - Better suited for headless/offscreen rendering scenarios
-// - Direct OpenGL texture export (zero-copy when supported)
-//
-// Required packages (Ubuntu/Debian):
-//   - libwpe-1.0-dev (or build from source)
-//   - wpewebkit (build from source or use Flatpak)
-//   - wpe-platform-headless-2.0 (recommended) OR wpebackend-fdo-1.0-dev (legacy)
-//
-// Build from source:
-//   See WPE_BACKEND.md or https://wpewebkit.org/about/get-wpe.html
+// Uses WebKitGTK 4.1 in a GtkOffscreenWindow and exposes rendered frames
+// through Flutter pixel-buffer textures.
 
 #include <flutter_linux/flutter_linux.h>
 
-// WPE WebKit core includes (always available)
-#include <wpe/webkit.h>
+// WebKitGTK core includes (always available)
+#include <webkit2/webkit2.h>
 #include <jsc/jsc.h>
 
 // WPEPlatform API (new modern API - default)
@@ -116,11 +97,10 @@ enum class WpePointerEventKind {
 // Pointer button type (matches Dart side)
 enum class WpePointerButton { None = 0, Primary = 1, Secondary = 2, Tertiary = 3 };
 
-/// InAppWebView - WPE WebKit based implementation
+/// InAppWebView - WebKitGTK based implementation
 ///
-/// This class provides offscreen web rendering using WPE WebKit.
-/// Unlike WebKitGTK, WPE doesn't require a GTK widget hierarchy
-/// and can render directly to GPU textures via the FDO backend.
+/// This class provides offscreen web rendering using WebKitGTK hosted in a
+/// GtkOffscreenWindow and publishes frames through Flutter textures.
 class InAppWebView {
  public:
   static constexpr const char* METHOD_CHANNEL_NAME_PREFIX =
@@ -464,8 +444,14 @@ class InAppWebView {
   // Context menu configuration
   std::shared_ptr<ContextMenu> context_menu_config_;
 
-  // WPE WebKit view
+  // WebKit web view
   WebKitWebView* webview_ = nullptr;
+
+#if !defined(HAVE_WPE_PLATFORM) && !defined(HAVE_WPE_BACKEND_LEGACY)
+  // WebKitGTK offscreen widget hierarchy.
+  GtkWidget* offscreen_window_ = nullptr;
+  guint snapshot_timer_id_ = 0;
+#endif
 
 #ifdef HAVE_WPE_PLATFORM
   // === WPEPlatform API members (modern) ===
@@ -661,6 +647,11 @@ class InAppWebView {
   void SetupMonitorChangeHandlers();
   void CleanupMonitorChangeHandlers();
   void UpdateMonitorRefreshRate();
+#if !defined(HAVE_WPE_PLATFORM) && !defined(HAVE_WPE_BACKEND_LEGACY)
+  void StartWebKitGtkSnapshotTimer();
+  void StopWebKitGtkSnapshotTimer();
+  void CaptureWebKitGtkSnapshot();
+#endif
 
  public:
 #ifdef HAVE_WPE_BACKEND_LEGACY
@@ -772,11 +763,11 @@ class InAppWebView {
 
   static gboolean OnShowOptionMenu(WebKitWebView* web_view,
                                    WebKitOptionMenu* menu,
-                                   WebKitRectangle* rectangle,
+                                   GdkRectangle* rectangle,
                                    gpointer user_data);
 
   // === Download Signals ===
-  static void OnDownloadStarted(WebKitNetworkSession* network_session,
+  static void OnDownloadStarted(WebKitWebContext* context,
                                 WebKitDownload* download,
                                 gpointer user_data);
 
